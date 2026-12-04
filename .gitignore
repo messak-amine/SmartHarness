@@ -69,3 +69,28 @@ firmware/**/build/
 firmware/**/sdkconfig
 firmware/**/sdkconfig.old
 firmware/**/managed_components/
+# SmartHarness - Local hardware configuration
+firmware/gateway/include/gateway_config.h
+dashboard/mosquitto.local.conf
+
+# Backup files
+*.bak
+build_backup/
+sdkconfig.old
+
+# Build directories
+build/
+.pio/
+.venv/
+node_modules/
+
+# Local databases
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets
+.env

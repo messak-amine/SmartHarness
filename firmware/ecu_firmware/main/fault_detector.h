@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /* Provisional thresholds for the 3.3 V software mock; recalibrate on hardware. */
-#define SH_FAULT_MIN_OK_MV        2500U
+#define SH_FAULT_MIN_OK_MV 1200U
 #define SH_CONFIRM_SAMPLES       3U
 #define SH_INTERMITTENT_WINDOW_MS 30000UL
 

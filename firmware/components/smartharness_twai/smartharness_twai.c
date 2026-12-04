@@ -1,4 +1,4 @@
-
+#include "esp_log.h"
 #include <stddef.h>
 #include <string.h>
 
@@ -20,6 +20,81 @@ static volatile uint32_t s_rx_dropped = 0;
 static twai_frame_t s_tx_message;
 static uint8_t s_tx_data[SH_CAN_PAYLOAD_SIZE];
 static bool s_tx_pending = false;
+
+static const char *TAG = "CAN_DRIVER";
+
+static bool s_recovering = false;
+
+/* Surveillance et recuperation du controleur CAN */
+static esp_err_t sh_twai_check_bus(void)
+{
+    if (s_twai_node == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    twai_node_status_t status = {0};
+
+    esp_err_t err = twai_node_get_info(
+        s_twai_node,
+        &status,
+        NULL
+    );
+
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    ESP_LOGI(
+        TAG,
+        "STATE=%d | TEC=%u | REC=%u",
+        (int)status.state,
+        (unsigned)status.tx_error_count,
+        (unsigned)status.rx_error_count
+    );
+
+    if (status.state == TWAI_ERROR_BUS_OFF) {
+
+        if (!s_recovering) {
+
+            ESP_LOGW(TAG, "BUS-OFF detected");
+
+            err = twai_node_recover(s_twai_node);
+
+            if (err == ESP_OK) {
+
+                s_recovering = true;
+
+                ESP_LOGW(
+                    TAG,
+                    "CAN recovery started"
+                );
+
+            } else {
+
+                ESP_LOGE(
+                    TAG,
+                    "Recovery error: %s",
+                    esp_err_to_name(err)
+                );
+            }
+        }
+
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (s_recovering) {
+
+        s_recovering = false;
+
+        ESP_LOGI(
+            TAG,
+            "CAN recovery completed"
+        );
+    }
+
+    return ESP_OK;
+}
+
 
 // --------------------------------------------------
 // 1. TWAI Reception Callback
@@ -187,7 +262,11 @@ esp_err_t sh_twai_send(
     {
         return ESP_ERR_INVALID_ARG;
     }
+	esp_err_t bus_err = sh_twai_check_bus();
 
+if (bus_err != ESP_OK) {
+    return bus_err;
+}
     sh_fault_event_t decoded;
 
     if (!sh_can_decode_fault(frame, &decoded))
