@@ -122,14 +122,18 @@ test('Chaîne réelle Mosquitto → Node-RED → SQLite, reprise et erreurs', {t
       assert.deepEqual(s.history.slice(0,100).map(row=>row.seq),Array.from({length:100},(_,i)=>199-i));
     });
     await t.test('Navigateur : quatre vues, routage, données partagées et mobile', {skip:!process.env.SH_PLAYWRIGHT_MODULE}, async()=>{
+      // Start a new observation period, keeping the real SQLite history. This
+      // guarantees UNKNOWN coverage even when the optional Gateway test ran.
+      await stop(red);await startRed();
+      assert.ok((await snapshot()).circuits.every(c=>c.status==='UNKNOWN'));
       const {chromium}=require(process.env.SH_PLAYWRIGHT_MODULE);
       const browser=await chromium.launch({headless:true,...(process.env.SH_BROWSER_CHANNEL?{channel:process.env.SH_BROWSER_CHANNEL}:{})});
       try {
         const page=await browser.newPage({viewport:{width:1920,height:1080}});
         const errors=[];
         let sockets=0;
-        page.on('pageerror',e=>errors.push(e.message));
-        page.on('console',m=>{if(m.type()==='error')errors.push(m.text());});
+        page.on('pageerror',e=>{errors.push(e.message);t.diagnostic(e.stack);});
+        page.on('console',m=>{if(m.type()==='error'){errors.push(m.text());t.diagnostic(m.text());}});
         page.on('websocket',()=>sockets++);
         const base='http://127.0.0.1:'+httpPort+'/dashboard/monitoring';
         const names={overview:'Vue d’ensemble',circuits:'Circuits',analytics:'Analyses',history:'Historique'};
@@ -147,8 +151,8 @@ test('Chaîne réelle Mosquitto → Node-RED → SQLite, reprise et erreurs', {t
         }
         await page.goto(base);
         await checkView('overview');
-          assert.equal(await page.locator('.brand-copy small').innerText(),'AUTOMOTIVE DIAGNOSTIC SYSTEM');
-          assert.equal(await page.locator('h1').textContent(),'Automotive Diagnostic Command Center');
+          assert.equal(await page.locator('.brand-copy small').innerText(),'SYSTÈME DE DIAGNOSTIC AUTOMOBILE');
+          assert.equal(await page.locator('h1').textContent(),'Diagnostic automobile Centre de supervision');
           assert.doesNotMatch(await page.locator('.sh-v2').innerText(), /mission\s*0?4|\bM04\b|démonstration locale/i);
         assert.equal(await page.locator('.circuit:visible').count(),0);
         const before=await snapshot();
@@ -185,6 +189,8 @@ test('Chaîne réelle Mosquitto → Node-RED → SQLite, reprise et erreurs', {t
         await until(async()=> (await snapshot()).total===before.total+1,'écriture hors vue circuits');
         await navigate('circuits');
         await until(async()=> (await page.locator('.circuit').nth(1).getAttribute('class')).includes('fault'),'panne partagée');
+        assert.equal(await page.locator('.circuit.fault .diagnosis>.dot').first().evaluate(el=>getComputedStyle(el).animationName),'sh-fault-breathe');
+        assert.equal(await page.locator('.bar-track>div').first().evaluate(el=>getComputedStyle(el).transitionProperty.includes('width')),true);
         await page.screenshot({path:path.join(dir,'dashboard-fault.png'),fullPage:true});
         await navigate('history');
         await publish(event(2,202,false));
@@ -256,6 +262,125 @@ test('Chaîne réelle Mosquitto → Node-RED → SQLite, reprise et erreurs', {t
         await page.setViewportSize({width:390,height:844});await navigate('overview');
         await page.screenshot({path:path.join(dir,'dashboard-mobile.png'),fullPage:true});
         assert.equal((await snapshot()).total,before.total+2);
+        // Preferences preserve filters, routing and the existing real-time socket.
+        await page.setViewportSize({width:1920,height:1080});
+        await navigate('history');
+        await page.getByLabel('Filtrer par circuit',{exact:true}).selectOption('2');
+        await page.getByLabel('Filtrer par diagnostic',{exact:true}).selectOption('0');
+        await until(()=>new URL(page.url()).searchParams.get('shType')==='0','filter URL settled');
+        const preferenceSockets=sockets;
+        const preferenceUrl=page.url();
+        await page.locator('.display-preferences select').selectOption('en');
+        await page.locator('.theme-toggle').click();
+        assert.equal(await page.locator('.sh').getAttribute('data-theme'),'light');
+        assert.equal(await page.locator('.sh').getAttribute('lang'),'en');
+        assert.equal(await page.locator('.view-heading h2').innerText(),'History');
+        assert.match(await page.locator('tbody').innerText(),/Recovery received/);
+        assert.equal(await page.getByLabel('Filter by circuit',{exact:true}).inputValue(),'2');
+        assert.equal(await page.getByLabel('Filter by diagnostic',{exact:true}).inputValue(),'0');
+        assert.equal(page.url(),preferenceUrl);
+        assert.equal(sockets,preferenceSockets);
+        assert.equal(await page.locator('.sh').evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(248, 250, 253)');
+        assert.equal(await page.locator('.sidebar nav .selected').evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(20, 85, 192)');
+        assert.equal(await page.locator('.sidebar nav .selected').evaluate(el=>getComputedStyle(el).color),'rgb(255, 255, 255)');
+        await page.addInitScript(() => {
+          const observer=new MutationObserver(() => {
+            const root=document.querySelector('.sh[data-theme]');
+            if(root) {
+              window.firstSmartHarnessAppearance={theme:root.dataset.theme,language:root.lang};
+              observer.disconnect();
+            }
+          });
+          observer.observe(document,{subtree:true,childList:true});
+        });
+        await page.reload();
+        await until(async()=>await page.locator('.sh[data-theme="light"][lang="en"]').count()===1,'saved preferences');
+        assert.deepEqual(await page.evaluate(()=>window.firstSmartHarnessAppearance),{theme:'light',language:'en'});
+        assert.equal(await page.getByLabel('Filter by circuit',{exact:true}).inputValue(),'2');
+        const socketsAfterReload=sockets;
+        // A new stored fault must coexist with a received recovery and restored
+        // UNKNOWN states across every language/theme, using the real pipeline.
+        await publish(event(1,300));
+        await until(async()=> (await snapshot()).circuits[0].status==='FAULT','visual-review fault');
+        assert.deepEqual((await snapshot()).circuits.map(c=>c.status),['FAULT','RECOVERED','UNKNOWN','UNKNOWN']);
+        for(const language of ['fr','en']) {
+          await page.locator('.display-preferences select').selectOption(language);
+          for(const theme of ['dark','light']) {
+            if(await page.locator('.sh').getAttribute('data-theme')!==theme)await page.locator('.theme-toggle').click();
+            for(const [width,height] of [[1920,1080],[3440,1440],[1366,768],[768,1024],[390,844],[667,375]]) {
+              await page.setViewportSize({width,height});
+              for(const index of [0,1,2,3]) {
+                await page.locator('.sidebar nav button').nth(index).click();
+                assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,language+' '+theme+' '+width+' view '+index);
+                if(index<2) {
+                  const vehicle=await page.locator('.vehicle').evaluate(el=>{
+                    const v=el.viewBox.baseVal,r=el.getBoundingClientRect();
+                    return {box:[v.x,v.y,v.width,v.height],ratio:r.width/r.height};
+                  });
+                  const expected=theme==='light'?[50,25,800,340]:[50,-25,800,430];
+                  assert.deepEqual(vehicle.box,expected,'SVG keeps its case-sensitive viewBox in the Vue DOM template');
+                  assert.ok(Math.abs(vehicle.ratio-expected[2]/expected[3])<0.01,'vehicle remains fully framed');
+                }
+                const controls=page.locator('.display-preferences');
+                await controls.scrollIntoViewIfNeeded();
+                assert.equal(await controls.isVisible(),true);
+                assert.ok(await controls.evaluate(el=>{const r=el.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth;}));
+                if(width<=800)assert.ok(await page.locator('.app-header').evaluate(el=>el.getBoundingClientRect().height<350),'compact mobile header');
+              }
+            }
+            for(const [device,width,height] of [['desktop',1920,1080],['mobile',390,844]]) {
+              await page.setViewportSize({width,height});
+              for(const [index,view] of ['overview','circuits','analytics','history'].entries()) {
+                await page.locator('.sidebar nav button').nth(index).click();
+                await page.screenshot({path:path.join(dir,[device,language,theme,view].join('-')+'.png'),fullPage:true});
+              }
+            }
+            await page.locator('.sidebar nav button').nth(2).click();
+            const stored=await snapshot();
+            const auditDb=new DatabaseSync(dbPath,{readOnly:true});
+            let history,total;
+            try {
+              history=auditDb.prepare('SELECT * FROM fault_events ORDER BY event_id DESC LIMIT 200').all();
+              total=auditDb.prepare('SELECT COUNT(*) AS total FROM fault_events').get().total;
+            } finally { auditDb.close(); }
+            assert.equal(stored.total,total,'snapshot total matches actual SQLite');
+            assert.deepEqual(stored.history.map(r=>r.event_id),history.map(r=>r.event_id));
+            const format=n=>n.toLocaleString(language==='en'?'en-GB':'fr-FR');
+            assert.deepEqual(await page.locator('.bar-row strong').allTextContents(),[1,2,3,4].map(c=>format(history.filter(r=>r.circuit===c).length)));
+            assert.deepEqual(await page.locator('.distribution-legend strong').allTextContents(),[1,0,2].map(code=>format(history.filter(r=>r.fault_code===code).length)));
+            assert.equal(await page.locator('.donut strong').innerText(),format(history.length));
+            const ratios=history.length ? ['A','B'].map(ecu=>history.filter(r=>r.ecu===ecu).length/history.length) : [null,null];
+            assert.deepEqual(await page.locator('.ecu-percentage').allTextContents(),ratios.map(r=>r===null?'—':r.toLocaleString(language==='en'?'en-GB':'fr-FR',{style:'percent',maximumFractionDigits:1})));
+            assert.equal(await page.locator('.ecu-track').first().isVisible(),theme==='light');
+            assert.equal(await page.locator('.connections .instrument-icon').first().isVisible(),theme==='light');
+            await page.locator('.sidebar nav button').nth(0).click();
+            assert.equal(await page.locator('[data-summary=total]').innerText(),format(total));
+            for(const [kind,count] of [['fault',1],['recovered',1],['unknown',2]]) {
+              assert.equal(Number((await page.locator('[data-summary='+kind+']').innerText()).split('/')[0]),count);
+            }
+          }
+        }
+        await page.locator('.sidebar nav button').nth(3).click();
+        await publish(event(2,203,false));
+        await until(async()=>await page.locator('tbody tr').first().locator('td').nth(6).innerText()==='203','English/light live reception');
+        assert.equal(sockets,socketsAfterReload);
+        await page.locator('.display-preferences select').selectOption('fr');
+        assert.match(await page.locator('tbody').innerText(),/Résolution reçue/);
+        await page.emulateMedia({reducedMotion:'no-preference'});
+        await page.locator('.sidebar nav button').nth(1).click();
+        await page.locator('.overview-grid').evaluate(async el=>{
+          await Promise.all(el.getAnimations().map(animation=>animation.finished));
+          el.dataset.animationRestarts='0';
+          el.addEventListener('animationstart',event=>{
+            if(event.target===el)el.dataset.animationRestarts=String(Number(el.dataset.animationRestarts)+1);
+          });
+        });
+        await publish(event(2,204));
+        await until(async()=> (await page.locator('.circuit').nth(1).getAttribute('class')).includes('fault'),'animated live fault');
+        assert.equal(await page.locator('.overview-grid').getAttribute('data-animation-restarts'),'0','MQTT must not restart the view animation');
+        await page.emulateMedia({reducedMotion:'reduce'});
+        assert.equal(await page.locator('.circuit.fault .diagnosis>.dot').first().evaluate(el=>getComputedStyle(el).animationName),'none');
+        assert.equal(await page.locator('.theme-toggle .sun').evaluate(el=>getComputedStyle(el).transitionDuration),'0s');
         assert.deepEqual(errors,[]);
       } finally { await browser.close(); }
     });

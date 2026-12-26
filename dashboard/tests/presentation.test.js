@@ -18,7 +18,7 @@ test('Présentation : archives séparées de UNKNOWN, graphiques vides sans vale
   assert.equal(vm.typeCounts[1].count, 1);
   vm.data.history = [];
   assert.ok(vm.circuitCounts.every(c => c.count === 0 && c.percent === 0));
-  assert.equal(vm.donutBackground, 'var(--border)');
+  assert.deepEqual(vm.donutStyle, { background: 'var(--border)' });
 });
 
 test('Présentation : filtres combinés, répétitions conservées et graphiques indépendants des filtres', async () => {
@@ -69,4 +69,81 @@ test('Routage : liens directs validés et valeurs inconnues ramenées à la vue 
     { section:'overview', filter:'all', ecuFilter:'all', typeFilter:'all' });
   vm.$route = { query: { unrelated:'kept', shCircuit:'4' } };
   assert.deepEqual(vm.routeQuery('analytics'), { unrelated:'kept', shView:'analytics' });
+});
+
+
+test('Préférences : défauts sûrs, persistance avant rendu et stockage indisponible', async t => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: undefined });
+  t.after(() => { if (descriptor) Object.defineProperty(globalThis, 'localStorage', descriptor); else delete globalThis.localStorage; });
+  const saved = new Map();
+  globalThis.localStorage = { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) };
+  const vm = await component();
+  assert.equal(vm.theme, 'dark'); assert.equal(vm.language, 'fr');
+  vm.setTheme('light'); vm.setLanguage('en');
+  const reloaded = await component();
+  assert.equal(reloaded.theme, 'light'); assert.equal(reloaded.language, 'en');
+  reloaded.setTheme('invalid'); reloaded.setLanguage('invalid');
+  assert.equal(reloaded.theme, 'light'); assert.equal(reloaded.language, 'en');
+  saved.set('smartharness.theme', 'invalid'); saved.set('smartharness.language', 'invalid');
+  assert.equal((await component()).theme, 'dark'); assert.equal((await component()).language, 'fr');
+  globalThis.localStorage = { getItem() { throw Error('denied'); }, setItem() { throw Error('denied'); } };
+  const blocked = await component();
+  blocked.setTheme('light'); blocked.setLanguage('en');
+  assert.equal(blocked.theme, 'light'); assert.equal(blocked.language, 'en');
+});
+
+test('Traductions : états, circuits, erreurs et nombres sans mutation des diagnostics', async () => {
+  const vm = await component();
+  vm.data.history = [{event_id:1,circuit:3,ecu:'B',fault_code:1,seq:65535,voltage_mv:12000}];
+  vm.section = 'history'; vm.filter = '3'; vm.ecuFilter = 'B'; vm.typeFilter = '1';
+  const before = JSON.stringify(vm.data);
+  const route = vm.routeValues({shView:'history',shCircuit:'3',shEcu:'B',shType:'1'});
+  vm.setLanguage('en'); vm.setTheme('light');
+  assert.equal(vm.currentView, 'History');
+  assert.deepEqual([1,2,3,4].map(id=>vm.circuitName(id)), ['Headlights','Indicators','Brake Lights','Ventilation']);
+  assert.deepEqual(['FAULT','RECOVERED','UNKNOWN'].map(s=>vm.label(s)), ['FAULT · disconnection','RECOVERY RECEIVED','UNKNOWN']);
+  assert.equal(vm.errorLabel('JSON invalide'), 'Invalid JSON');
+  assert.equal(vm.errorLabel('seq: entier uint16 requis'), 'seq: uint16 integer required');
+  assert.equal(vm.number(12000), '12,000');
+  assert.equal(vm.time(null), 'No reception');
+  assert.equal(vm.rows.length, 1);
+  assert.equal(JSON.stringify(vm.data), before);
+  assert.equal(vm.section, route.section); assert.equal(vm.filter, route.filter);
+  assert.equal(vm.ecuFilter, route.ecuFilter); assert.equal(vm.typeFilter, route.typeFilter);
+  vm.setLanguage('fr');
+  assert.equal(vm.circuitName(3), 'Feux stop');
+  assert.equal(vm.number(12000), (12000).toLocaleString('fr-FR'));
+});
+
+
+test('Graphique animé : proportions issues des réceptions, doublons inclus', async () => {
+  const vm = await component();
+  vm.data.history = [{fault_code:1},{fault_code:1},{fault_code:0},{fault_code:2}];
+  assert.deepEqual(vm.donutStyle, {'--sh-fault-end':'50%','--sh-recovery-end':'75%'});
+  vm.setLanguage('en'); vm.setTheme('light');
+  assert.deepEqual(vm.donutStyle, {'--sh-fault-end':'50%','--sh-recovery-end':'75%'});
+});
+
+test('Analyses claires : pourcentages de la fenêtre, répétitions incluses, vide sans pourcentage', async () => {
+  const vm = await component();
+  vm.data.total = 1200;
+  assert.equal(vm.historyShare(0), null);
+  assert.equal(vm.percentage(vm.historyShare(0)), '—');
+  vm.data.history = [
+    { ecu:'A', circuit:1, fault_code:1, seq:0 },
+    { ecu:'A', circuit:1, fault_code:1, seq:0 },
+    { ecu:'B', circuit:3, fault_code:0, seq:1 }
+  ];
+  const before = JSON.stringify(vm.data);
+  assert.deepEqual(vm.ecuCounts.map(e=>e.count), [2,1]);
+  assert.equal(vm.historyShare(vm.ecuCounts[0].count), 2/3);
+  vm.setLanguage('en');
+  assert.equal(vm.percentage(vm.historyShare(2)), '66.7%');
+  vm.setLanguage('fr');
+  assert.match(vm.percentage(vm.historyShare(2)), /^66,7\s%$/);
+  vm.filter='3'; vm.typeFilter='0';
+  assert.equal(vm.historyShare(vm.typeCounts[0].count), 2/3);
+  assert.equal(vm.circuitCounts[0].percent, 100);
+  assert.equal(JSON.stringify(vm.data), before);
 });
