@@ -17,13 +17,13 @@ The ECU role is selected using ESP-IDF Kconfig.
 ## Features
 
 - Configurable ECU A/B firmware architecture
-- Simulated sensor voltage acquisition (0–3300 mV)
+- Push-button control and calibrated ADC1 voltage feedback on the physical bench
 - Open-circuit fault detection with sample confirmation
 - Automatic fault recovery detection
 - Intermittent fault classification
 - Independent fault monitoring per circuit
 - Diagnostic event generation with sequence tracking
-- CAN v1 frame encoding and round-trip compatibility using the shared codec
+- CAN v1 frame encoding and transmission through the ESP32 TWAI controller
 - Native C unit tests
 
 ## Firmware Structure
@@ -50,18 +50,22 @@ firmware/ecu_firmware/
 
 ## Fault Detection
 
-The software detects faults using configurable monitoring parameters:
+The [ECU application](main/ecu_firmware.c) reads the buttons every 20 ms with 40 ms of debounce. Every 250 ms it averages 16 ADC samples for each circuit and converts the result to millivolts.
 
-- Open-circuit threshold: 2500 mV
-- Fault confirmation: 3 consecutive invalid samples
-- Recovery confirmation: 3 consecutive valid samples
-- Intermittent detection: repeated confirmed faults within 30 seconds
+| Circuit | Output GPIO | Button GPIO | ADC1 channel | Expected feedback when ON |
+| --- | ---: | ---: | ---: | --- |
+| A1 · Headlights | 25 | 33 | 6 | At least 1,200 mV |
+| A2 · Indicators | 26 | 32 | 7 | At least 1,200 mV |
+| B3 · Brake lights | 25 | 33 | 7 | At least 1,200 mV |
+| B4 · Ventilation | 26 | 32 | 6 | At most 800 mV at the MOSFET drain |
 
-These parameters are currently evaluated using simulated sensor inputs and require hardware calibration.
+The fan circuit uses inverted feedback. The detector checks the normalized signal, while the CAN frame carries the measured voltage. Three consecutive out-of-range readings confirm a fault. Three consecutive valid readings confirm recovery. Switching a circuit off resets the sample counters and preserves any active fault.
+
+A second confirmed fault within 30 seconds of the previous one is classified locally as intermittent.
 
 ## CAN Diagnostic Interface
 
-The ECU firmware prepares diagnostic events for the shared CAN communication layer.
+The ECUs transmit over a wired CAN bus at **250 kbit/s** using GPIO 5 for TX and GPIO 4 for RX. Each ESP32 connects to the bus through an external CAN transceiver.
 
 | Parameter | Value |
 |-----------|-------|
@@ -71,29 +75,19 @@ The ECU firmware prepares diagnostic events for the shared CAN communication lay
 | Payload Length | 8 bytes |
 | Protocol Version | 0x01 |
 
-Fault codes:
-- `0`: Recovery
-- `1`: Open circuit
-- `2`: Intermittent fault (local classification only; sent as code `1` with CAN v1)
+The firmware uses three local fault codes.
 
-The diagnostic interface follows the project CAN contract defined in `contracts/can_protocol.md`.
+- `0` indicates no active fault.
+- `1` indicates an open circuit.
+- `2` indicates an intermittent fault locally. CAN v1 carries it as code `1`.
 
-The application generates a diagnostic event, converts it with `ecu_can_adapter.c`,
-then encodes it with the existing `smartharness_can` component. It logs the
-resulting CAN frame, but does **not transmit it on a physical bus**.
+The [ECU adapter](main/ecu_can_adapter.c) maps events to the [CAN v1 format](../../contracts/can_protocol.md). The [shared codec](../components/smartharness_can/) encodes each frame, and the [TWAI driver](../components/smartharness_twai/) submits it to the bus.
 
-**Compatibility decision (temporary):** CAN v1 code `2` is reserved and the
-shared encoder rejects it. Local intermittent code `2` is **mapped to wire code
-`1`** (disconnection), while the local code stays `2` in logs. The receiver
-cannot distinguish these two cases yet. Do **not** add code `2` to physical CAN
-until Membre 2/3 approve and update the codec/gateway/contract together.
-TWAI driver startup, GPIO pin allocation and bus TX require future hardware integration.
+The bench firmware also sends periodic status frames every two seconds. The gateway can receive these while the circuit state stays unchanged.
 
 ## Build
 
-Requirements:
-- ESP-IDF v5.5.6
-- ESP32 target
+Use ESP-IDF v5.5.6 with the ESP32 target.
 
 ```bash
 cd firmware/ecu_firmware
@@ -102,57 +96,26 @@ idf.py menuconfig
 idf.py build
 ```
 
-Select ECU A or ECU B in the project configuration before building.
+In `menuconfig`, open **SmartHarness ECU Configuration → Select ECU role**. Build and flash one board as ECU A and the other as ECU B. The [ESP32 gateway](../gateway/README.md) uses the `esp32-can` build on the third board.
 
 ## Testing
 
-Run native C unit tests:
+Run the native tests from the repository root. These tests use simulated sensor inputs to exercise the detector, event generation and CAN adapter on a host computer.
 
-Windows PowerShell:
+### Windows PowerShell
 
 ```powershell
 .\firmware\ecu_firmware\tests\run_tests.ps1
 ```
 
-Linux:
+### Linux
 
 ```bash
 bash firmware/ecu_firmware/tests/run_tests.sh
 ```
 
-Latest local validation:
-- Native C tests: 52 previously passed locally; additional cross-component tests run with the updated runner
-- Project Python regression tests: 69 passed
+### Test results on the hardware revision
 
-## Integration Status
+The [threshold assertion](tests/test_fault_detector.c#L45) still expects the original 2,500 mV simulation value. It fails against the [1,200 mV LED threshold](main/fault_detector.h) used on the working bench.
 
-Implemented:
-- ECU role configuration
-- Simulated sensor acquisition
-- Fault detection and recovery
-- Intermittent fault classification
-- Diagnostic event preparation and CAN v1 encoding (software only)
-- Native software testing
-
-Pending:
-- Hardware ADC/GPIO integration
-- Physical TWAI/CAN transmission integration
-- Gateway interoperability validation
-- Physical ESP32 testing
-
-## Project
-
-Part of the SmartHarness distributed automotive wiring harness monitoring system.
-
-## Software integration validation
-
-From the repository root, run `bash firmware/ecu_firmware/tests/run_tests.sh`
-(or the PowerShell variant above). The script now also compiles ECU application
-sources together with the shared CAN v1 codec. GitHub Actions runs the same
-suite in the `ecu-native` job. Run ESP-IDF builds **for both Kconfig roles** on
-an ESP-IDF v5.5.6 installation; native GCC is not a substitute for those builds.
-
-The demo's elapsed time is taken from `esp_timer_get_time()` instead of
-incrementing a counter for each loop iteration. Sensor inputs are still mock
-values, with an intentionally simulated disconnected circuit. Thresholds must
-be calibrated with actual hardware later.
+See the [hardware photos and ECU A measurements](../../README.md#hardware-in-operation) for the physical setup.

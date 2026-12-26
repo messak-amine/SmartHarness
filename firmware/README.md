@@ -27,7 +27,7 @@ Functions:
 
 Configured bitrate: 250 kbit/s.
 
-The current implementation is intended for single-caller use. Concurrent access, queue overflow behavior and recovery from bus errors require further validation.
+The ECU application uses a single caller for transmission. The receive interrupt passes frames to a 16-entry FreeRTOS queue. The driver counts frames dropped when the queue fills and initiates recovery if the controller enters bus-off.
 
 ## Testing
 
@@ -47,8 +47,8 @@ idf.py build
 
 - Native CAN encoding/decoding tests: passed
 - ESP32 firmware compilation: passed
-- TWAI initialization, transmission and reception: compiled
-- Physical CAN communication: not yet tested
+- Both ESP32 ECUs transmitted diagnostic frames on the wired 250 kbit/s CAN bus.
+- The ESP32 gateway received and decoded the frames for MQTT publication. See the [assembled bench and live readings](../README.md#hardware-in-operation).
 
 ## Hardware Requirements
 
